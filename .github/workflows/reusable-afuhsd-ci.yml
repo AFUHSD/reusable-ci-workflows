@@ -1,0 +1,280 @@
+# Reusable CI: the org-standard build/test gate (`afuhsd-ci`).
+# Detects .NET (.sln/.slnx, net8.0 and net10.0) and Python, builds, runs the full test suite, and FAILS when a repo has no tests
+# (Tier C repos may opt out with allow-no-tests). Also checks SQL scripts against our
+# pin-database rule and blocks edits to already-applied migrations.
+#
+# Ported from Peninsula School District's reusable-psd-ci.yml (psd401/.github, MIT).
+# Hardening kept from theirs: inputs reach bash only through env:, never ${{ }} inside run:;
+# third-party actions are SHA-pinned; checkout does not persist credentials.
+# PR code runs only on GitHub-hosted runners, never on the district web host.
+name: Reusable AFUHSD CI
+
+on:
+  workflow_call:
+    inputs:
+      os:
+        description: "ubuntu | windows (use windows only when tests need Windows APIs)"
+        type: string
+        default: "ubuntu"
+      working-directory:
+        type: string
+        default: "."
+      dotnet-version:
+        description: "SDK(s) to install, newline-separated. Apps target net10.0; older net8.0 repos need both."
+        type: string
+        default: |
+          8.0.x
+          10.0.x
+      python-version:
+        type: string
+        default: "3.11"
+      build-command:
+        description: "auto = dotnet build of the .sln (or single .csproj); empty = skip"
+        type: string
+        default: "auto"
+      test-command:
+        description: "auto = dotnet test and/or pytest when tests exist; a repo with none FAILS"
+        type: string
+        default: "auto"
+      dotnet-test-filter:
+        description: "Passed to dotnet test --filter on the auto path (e.g. Category!=Live); the zero-test guard still applies"
+        type: string
+        default: ""
+      lint-command:
+        description: "auto = ruff check when ruff is configured; custom command otherwise"
+        type: string
+        default: "auto"
+      warnings-as-errors:
+        description: "Pass -warnaserror to dotnet build (turn on per repo once its warnings are zero)"
+        type: boolean
+        default: false
+      allow-no-tests:
+        description: "Tier C escape hatch only"
+        type: boolean
+        default: false
+      sql-guards:
+        description: "Pin-database check on .sql files: warn | fail | off"
+        type: string
+        default: "warn"
+      sql-guard-paths:
+        description: "Space-separated git pathspecs of manual-run SQL scripts to check"
+        type: string
+        default: "*.sql"
+      migration-paths:
+        description: "Space-separated git pathspecs of numbered migrations that must never change once on the base branch"
+        type: string
+        default: "**/[0-9][0-9]*.sql **/Migrations/[0-9]*_*.cs"
+    secrets:
+      AFSERVER_READ_TOKEN:
+        description: >-
+          Optional. A fine-grained token with Contents:read on AFUHSD/afserver (org secret of the same name; callers pass
+          `secrets: inherit`). Lets a Python repo list `afserver @ git+https://github.com/AFUHSD/afserver@main` in
+          requirements.txt, because the district library is private and not on PyPI (af-standards#45).
+        required: false
+
+jobs:
+  run:
+    name: afuhsd-ci
+    runs-on: ${{ inputs.os == 'windows' && 'windows-latest' || 'ubuntu-latest' }}
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Detect stacks
+        id: detect
+        run: |
+          sln=$(git ls-files '*.slnx' '*.sln' | head -1)
+          csproj_count=$(git ls-files '*.csproj' | wc -l)
+          dotnet=false; target=""
+          if [ -n "$sln" ]; then dotnet=true; target="$sln";
+          elif [ "$csproj_count" -eq 1 ]; then dotnet=true; target=$(git ls-files '*.csproj');
+          elif [ "$csproj_count" -gt 1 ]; then echo "::error::$csproj_count .csproj files and no .sln/.slnx. Add a solution file so CI builds one graph."; exit 1; fi
+          dotnet_tests=false
+          if [ "$dotnet" = true ] && git ls-files '*.csproj' | xargs grep -lE 'Microsoft\.NET\.Test\.Sdk|xunit|NUnit|MSTest' >/dev/null 2>&1; then dotnet_tests=true; fi
+          python=false; py_tests=false
+          # Python = a manifest OR any tracked .py file. Many district jobs have no manifest and run on a
+          # shared venv; without this their real tests were invisible to CI (rollout wave, 2026-09-24).
+          if git ls-files 'pyproject.toml' 'requirements*.txt' '*/requirements*.txt' '*.py' | grep -q .; then python=true; fi
+          # Test files: test_*.py, *_test.py, and the tests_*.py naming several SFTP feeds use.
+          if [ "$python" = true ] && git ls-files | grep -qE '(^|/)(tests?_[^/]*|[^/]*_test)\.py$'; then py_tests=true; fi
+          sql=false; git ls-files '*.sql' | grep -q . && sql=true
+          {
+            echo "dotnet=$dotnet"; echo "target=$target"; echo "dotnet_tests=$dotnet_tests"
+            echo "python=$python"; echo "py_tests=$py_tests"; echo "sql=$sql"
+          } | tee -a "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        if: steps.detect.outputs.dotnet == 'true'
+        with:
+          dotnet-version: ${{ inputs.dotnet-version }}
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: steps.detect.outputs.python == 'true'
+        with:
+          python-version: ${{ inputs.python-version }}
+
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        if: steps.detect.outputs.python == 'true'
+
+      # The district's own Python library (afserver) is a private GitHub repo, not a PyPI package. A consumer lists it as
+      # `afserver @ git+https://github.com/AFUHSD/afserver@main`; this step lets git authenticate that one clone with the
+      # read token, and the next step forgets the token whatever happens. Without the secret, the install of such a repo
+      # fails exactly as before, with a clear message.
+      - name: Authenticate to the district library
+        if: steps.detect.outputs.python == 'true'
+        env:
+          AFSERVER_READ_TOKEN: ${{ secrets.AFSERVER_READ_TOKEN }}
+        run: |
+          # NOT `if ... | xargs -r grep -q ...`. With no candidate files at all,
+          # xargs -r never runs grep and exits 0, so the condition held on every
+          # repo that has Python files but no requirements file -- and the job then
+          # failed demanding a secret it did not need. af-job-hub (C#, six tool
+          # scripts, no requirements.txt) was red on every run including master
+          # pushes from 2026-09-25. Capture the matches and test for text instead,
+          # so "matched nothing" and "matched something" cannot look alike.
+          afserver_refs="$(git ls-files 'requirements*.txt' '*/requirements*.txt' 'pyproject.toml' \
+                           | xargs -r grep -lE 'github\.com/AFUHSD/afserver' || true)"
+          if [ -n "$afserver_refs" ]; then
+            if [ -z "$AFSERVER_READ_TOKEN" ]; then
+              echo "::error::This repo installs afserver from git ($(echo $afserver_refs)) but the caller passed no AFSERVER_READ_TOKEN (add 'secrets: inherit' to the ci job; the org secret is Luke's to mint, af-standards#45)."; exit 1
+            fi
+            git config --global "url.https://x-access-token:${AFSERVER_READ_TOKEN}@github.com/AFUHSD/afserver.insteadOf" "https://github.com/AFUHSD/afserver"
+            echo "afserver: git auth configured for this job"
+          else
+            echo "afserver: not referenced; nothing to do"
+          fi
+
+      - name: Install Python dependencies
+        if: steps.detect.outputs.python == 'true'
+        run: |
+          if [ -f uv.lock ]; then uv sync --frozen
+          elif [ -f pyproject.toml ]; then uv venv && uv pip install -e ".[dev]" 2>/dev/null || uv pip install -e .
+          else uv venv && for f in $(git ls-files 'requirements*.txt' '*/requirements*.txt'); do uv pip install -r "$f"; done
+          fi
+          uv pip install pytest ruff >/dev/null
+
+      - name: Forget the district library token
+        if: always() && steps.detect.outputs.python == 'true'
+        run: git config --global --unset-all "url.https://x-access-token:${AFSERVER_READ_TOKEN}@github.com/AFUHSD/afserver.insteadOf" 2>/dev/null || true
+        env:
+          AFSERVER_READ_TOKEN: ${{ secrets.AFSERVER_READ_TOKEN }}
+
+      - name: Lint
+        env:
+          LINT_CMD: ${{ inputs.lint-command }}
+          PYTHON: ${{ steps.detect.outputs.python }}
+        run: |
+          if [ "$LINT_CMD" != "auto" ]; then
+            [ -n "$LINT_CMD" ] && { echo "== lint (custom)"; eval "$LINT_CMD"; } || echo "== lint: disabled"
+          elif [ "$PYTHON" = true ] && { [ -f ruff.toml ] || grep -q '\[tool\.ruff' pyproject.toml 2>/dev/null; }; then
+            echo "== lint (ruff)"; uv run ruff check .
+          else
+            echo "== lint: nothing configured, skipped"
+          fi
+
+      - name: Build
+        if: inputs.build-command != ''
+        env:
+          BUILD_CMD: ${{ inputs.build-command }}
+          DOTNET: ${{ steps.detect.outputs.dotnet }}
+          TARGET: ${{ steps.detect.outputs.target }}
+          WAE: ${{ inputs.warnings-as-errors }}
+        run: |
+          if [ "$BUILD_CMD" != "auto" ]; then echo "== build (custom)"; eval "$BUILD_CMD"
+          elif [ "$DOTNET" = true ]; then
+            flags="-c Release"; [ "$WAE" = true ] && flags="$flags -warnaserror"
+            echo "== dotnet build $TARGET $flags"; dotnet build "$TARGET" $flags
+          else echo "== build: nothing to build"; fi
+
+      - name: Test
+        env:
+          TEST_CMD: ${{ inputs.test-command }}
+          DOTNET_TESTS: ${{ steps.detect.outputs.dotnet_tests }}
+          PY_TESTS: ${{ steps.detect.outputs.py_tests }}
+          TARGET: ${{ steps.detect.outputs.target }}
+          ALLOW_NO_TESTS: ${{ inputs.allow-no-tests }}
+          FILTER: ${{ inputs.dotnet-test-filter }}
+        run: |
+          set -e
+          if [ "$TEST_CMD" != "auto" ]; then
+            if [ -n "$TEST_CMD" ]; then echo "== test (custom)"; eval "$TEST_CMD"; exit 0; fi
+          fi
+          ran=false
+          if [ "$DOTNET_TESTS" = true ]; then
+            if [ -n "$FILTER" ]; then
+              echo "== dotnet test --filter $FILTER"
+              dotnet test "$TARGET" -c Release --no-build --filter "$FILTER" --logger "console;verbosity=normal" | tee "$RUNNER_TEMP/dotnet-test.log"
+            else
+              echo "== dotnet test"
+              dotnet test "$TARGET" -c Release --no-build --logger "console;verbosity=normal" | tee "$RUNNER_TEMP/dotnet-test.log"
+            fi
+            # A test project that discovers zero tests exits 0. That is "no tests", not a pass.
+            if grep -qE 'No test is available|Total tests: 0\b' "$RUNNER_TEMP/dotnet-test.log" \
+               || ! grep -qE 'Total tests: [1-9]|Passed: [1-9]|Passed!' "$RUNNER_TEMP/dotnet-test.log"; then
+              echo "::error::dotnet test discovered zero tests. A test project with no tests is not a passing suite."; exit 1
+            fi
+            ran=true
+          fi
+          if [ "$PY_TESTS" = true ]; then
+            # pytest also collects unittest.TestCase classes. Exit 5 (nothing collected) fails the step.
+            echo "== pytest"; uv run pytest -q -o python_files="test_*.py *_test.py tests_*.py"; ran=true
+          fi
+          if [ "$ran" = false ]; then
+            if [ "$ALLOW_NO_TESTS" = true ]; then echo "::warning::No tests found (allowed: Tier C escape hatch)"
+            else echo "::error::No tests found. Every Tier A/B repo needs tests (af-standards docs/tier-model.md)."; exit 1; fi
+          fi
+
+      - name: SQL pin-database guards
+        if: steps.detect.outputs.sql == 'true' && inputs.sql-guards != 'off'
+        env:
+          MODE: ${{ inputs.sql-guards }}
+          PATHS: ${{ inputs.sql-guard-paths }}
+        run: |
+          # Rule (district-app-hosting skill): a manual-run script names its server in a comment, pins
+          # USE [Db], and guards with an EXACT DB_NAME() <> check (never LIKE). RAISERROR cannot take
+          # DB_NAME() as a substitution argument: that is a syntax error and the guard never fires.
+          fails=0
+          # shellcheck disable=SC2086
+          for f in $(git ls-files -- $PATHS); do
+            problems=""
+            grep -qiE '^[[:space:]]*USE[[:space:]]+\[?[A-Za-z0-9_]+' "$f" || problems="$problems no-USE;"
+            # Exact guard: DB_NAME() is read (inline or into a variable) and compared with <> / != to a literal.
+            { grep -qiE 'DB_NAME\(\)' "$f" && grep -qiE "(<>|!=)[[:space:]]*N?'[A-Za-z0-9_]+'" "$f"; } || problems="$problems no-exact-DB_NAME-guard;"
+            grep -qiE 'DB_NAME\(\)[[:space:]]+(NOT[[:space:]]+)?LIKE' "$f" && problems="$problems LIKE-guard;"
+            grep -qiE 'RAISERROR[[:space:]]*\([^;]*DB_NAME\(\)' "$f" && problems="$problems RAISERROR-with-DB_NAME()-does-not-compile;"
+            if [ -n "$problems" ]; then
+              fails=$((fails+1))
+              if [ "$MODE" = fail ]; then echo "::error file=$f::SQL guard:$problems"; else echo "::warning file=$f::SQL guard:$problems"; fi
+            fi
+          done
+          echo "SQL guard findings: $fails (mode: $MODE)"
+          [ "$MODE" = fail ] && [ "$fails" -gt 0 ] && exit 1 || true
+
+      - name: Applied migrations are immutable
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.base_ref }}
+          PATHS: ${{ inputs.migration-paths }}
+        run: |
+          # From Peninsula's check-applied-migrations.ts: a migration that exists on the base branch has
+          # (or will have) run somewhere. Editing or deleting it silently forks history. Add a new one.
+          # No re-fetch: checkout ran with fetch-depth 0 (all branches) and persist-credentials false,
+          # so a second fetch has no credentials on a private repo (the canary caught this).
+          git rev-parse --verify --quiet "origin/$BASE" >/dev/null || { echo "::error::origin/$BASE not present after checkout"; exit 1; }
+          # shellcheck disable=SC2086
+          changed=$(git diff --name-status "origin/$BASE...HEAD" -- $PATHS | awk '$1 ~ /^(M|D|R)/ {print $2}')
+          [ -z "$changed" ] && { echo "no applied migration touched"; exit 0; }
+          if git log --format=%B "origin/$BASE..HEAD" | grep -q '^Migration-History-Override:'; then
+            echo "::warning::Applied migrations changed, allowed by Migration-History-Override trailer:"; echo "$changed"; exit 0
+          fi
+          for f in $changed; do echo "::error file=$f::Applied migration edited or deleted. Add a new migration instead (or add a Migration-History-Override: <reason> commit trailer)."; done
+          exit 1

@@ -1,0 +1,25 @@
+# Proves the library on itself: the two reusable workflows run against a tiny .NET solution in tests/sample-dotnet,
+# on GitHub-hosted runners only, with no district network and no secrets. A change to either workflow must keep
+# this green before it merges.
+name: Self-test
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: self-test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci:
+    uses: ./.github/workflows/reusable-afuhsd-ci.yml
+    with:
+      warnings-as-errors: true
+  security:
+    uses: ./.github/workflows/reusable-security-scan.yml

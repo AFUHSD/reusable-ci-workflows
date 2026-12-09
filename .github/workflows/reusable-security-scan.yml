@@ -1,0 +1,82 @@
+# Reusable security scan (`security-scan`): gitleaks over the FULL git history + zizmor over workflows.
+# Scanners run as pinned CLI versions, never convenience actions (Peninsula's lesson from the
+# trivy-action compromise). Our private repos have no GitHub secret scanning, so gitleaks on every
+# PR is the compensating control, alongside the machine-wide pre-commit secret guard.
+#
+# Ported from Peninsula School District's reusable-security-scan.yml (psd401/.github, MIT).
+# A repo may add a .gitleaks.toml at its root for allowlists (lockfiles, known test fixtures);
+# every allowlist entry needs a comment saying why.
+name: Reusable Security Scan
+
+on:
+  workflow_call:
+    inputs:
+      run-gitleaks:
+        type: boolean
+        default: true
+      dependency-review:
+        description: "PR dependency review (needs GitHub code security on private repos; off until licensed)"
+        type: boolean
+        default: false
+
+jobs:
+  run:
+    name: security-scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: zizmor (GitHub Actions workflow audit)
+        env:
+          ZIZMOR_VERSION: "1.30.1"
+        run: |
+          if [ -d .github/workflows ]; then
+            pipx install "zizmor==${ZIZMOR_VERSION}" >/dev/null 2>&1 || pip install --quiet "zizmor==${ZIZMOR_VERSION}"
+            # Org policy unless the repo ships its own zizmor.yml: same-org reusable workflows may be
+            # referenced by ref (@main); every third-party action must be pinned to a commit SHA.
+            cfg=""
+            for c in zizmor.yml .github/zizmor.yml; do [ -f "$c" ] && cfg="$c"; done
+            if [ -z "$cfg" ]; then
+              cfg="$RUNNER_TEMP/zizmor.yml"
+              printf 'rules:\n  unpinned-uses:\n    config:\n      policies:\n        "AFUHSD/*": ref-pin\n        "*": hash-pin\n' > "$cfg"
+            fi
+            zizmor --offline --config "$cfg" --min-severity high .github/workflows/ \
+              || { echo "::error::zizmor found high-severity workflow issues"; exit 1; }
+          else
+            echo "no workflows to audit"
+          fi
+
+      - name: gitleaks (full-history secret scan)
+        if: inputs.run-gitleaks
+        env:
+          GITLEAKS_VERSION: "8.30.1"
+        run: |
+          # Retry the download: on 2026-11-08 github.com answered 504 for the release asset for two hours
+          # and six PRs failed this gate without gitleaks ever running. --retry-all-errors covers HTTP 5xx.
+          curl -sSfL --retry 6 --retry-delay 15 --retry-all-errors \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" -o gl.tgz
+          tar -xzf gl.tgz gitleaks
+          # Scan the history reachable from HEAD (the PR merge commit, or the pushed commit), not --all:
+          # with fetch-depth 0 every branch is present, and one bad branch would fail every other PR
+          # (the canary caught this). Each branch is still scanned by its own runs.
+          ./gitleaks git --no-banner --redact --exit-code 1 --log-opts="HEAD" . \
+            || { echo "::error::gitleaks found potential secrets (values redacted above). Rotate first, then purge; see AFUHSD/.github SECURITY.md"; exit 1; }
+
+  dependency-review:
+    name: dependency-review
+    if: github.event_name == 'pull_request' && inputs.dependency-review
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/dependency-review-action@2031cfc080254a8a887f58cffee85186f0e49e48 # v4.9.0
+        with:
+          fail-on-severity: high
+          deny-licenses: "AGPL-3.0, GPL-3.0"
